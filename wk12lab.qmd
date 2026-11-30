@@ -1,0 +1,71 @@
+---
+title: "STAT 1560: Week 12/13 Lab"
+author: Hannah Han
+format: pdf
+editor: visual
+---
+
+## Project Goal
+
+Suppose you manage a bike-share network and need to decide how many bikes to place at each station at the start of the day. Use past trip data to estimate user demand, then simulate requests to compare different placements of the same fleet. Your goal is to recommend a placement that serves more requests.
+
+Use the model from Lab 11: independent NHPPs for origin--destination pairs, with hourly rates that repeat each day. You may reuse or improve your arrival-rate estimator and NHPP simulator.
+
+## Design
+
+Before coding, sketch how you will go from the trip data to a placement recommendation. Include importing and cleaning the data, estimating arrival rates, simulating requests, evaluating placements, and summarizing results. Identify the functions you will need and what each takes in and returns. You may use a diagram or pseudocode.
+
+![](images/clipboard-2686910579.png){width="392"}
+
+Choose how to generate and compare placements. For example, compare an even allocation with one based on estimated demand. Two placements for one fixed fleet size are sufficient. Choose a measure for comparing them, such as the mean number of requests served per day.
+
+You may assume that a bike arrives at its destination immediately after a request is served, so you do not need to model travel time.
+
+![](images/clipboard-4148693652.png)
+
+## Implement
+
+Connect your Week 11 functions and add functions to create and evaluate placements. Check that the functions use consistent station labels and time formats.
+
+Recall that the Week 11 estimator returns `NA` when bike availability is zero. We cannot estimate demand for that station pair and hour from the data. Decide how to handle these rates before simulating and explain your choice. An `NA` rate does not mean there is no demand.
+
+Start with a small example and run one simulated day through all your functions. Once this works, compare placements over 100--200 simulated days. Use the same requests for both placements on each day so you can compare how they respond to the same demand.
+
+Keep your functions, tests, and main analysis script in separate files. For example, use `bike_functions.R`, `tests/test_bikes.R`, and `run_analysis.R`, with generated tables and figures in `results/`. Keep settings such as your fleet size, repetitions, and seed together.
+
+### Using `.gitignore`
+
+A **`.gitignore` file** lists files and folders that Git should ignore when adding new files. Create a file named `.gitignore` in your main project folder. For example:
+
+``` text
+# Local data and R session files
+/data/
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store
+```
+
+Here, `/data/` tells Git to ignore the data folder in your main project folder. Keep the raw CSV there and explain in your README where to find it. Commit your code, tests, README, `.gitignore`, and final tables or figures. Use `git status --ignored` to check which files are being ignored.
+
+Ignoring a file does not stop tracking it if it was already committed. If necessary, `git rm --cached path/to/file` removes it from Git's index while keeping the local copy; earlier commits still contain it. Keep raw data out of the repository you share on GitHub.
+
+## Test
+
+Use small examples with known answers to test your functions. For example:
+
+- **Rate estimation:** Calculate a rate by hand, including days with no trips and the adjustment for bike availability.
+- **Arrival simulation:** Check that zero rates produce no requests and that simulated times, stations, and acceptance probabilities are valid. Compare average counts over repeated simulations with the expected counts.
+- **Placement evaluation:** Trace a few requests by hand, including an empty origin and a same-station trip. Check that inventories stay nonnegative, bikes are conserved, and served plus unserved equals total requests.
+
+Save these checks in your test file. Be prepared to explain them at your TA check-in.
+
+## Iterate
+
+As you test your code, use the results to revise your functions or design. When something fails, work through a small example to find the cause, make a change, and rerun your tests. Get each piece working before adding more.
+
+Document your functions and update your README with the required packages, data location, and instructions for running the tests and analysis. Push your code to GitHub.
+
+## Recommendation
+
+Recommend a placement using your simulation results. Your final results should summarize served and unserved requests using test statistics, confidence intervals, tables, or figures. A confidence interval in this setting describes simulation uncertainty for your fitted model.
