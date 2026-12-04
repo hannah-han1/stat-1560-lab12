@@ -17,11 +17,13 @@ Before coding, sketch how you will go from the trip data to a placement recommen
 
 ![](images/clipboard-2686910579.png){width="392"}
 
+![](images/clipboard-4148693652.png)
+
 Choose how to generate and compare placements. For example, compare an even allocation with one based on estimated demand. Two placements for one fixed fleet size are sufficient. Choose a measure for comparing them, such as the mean number of requests served per day.
 
-You may assume that a bike arrives at its destination immediately after a request is served, so you do not need to model travel time.
+- I have chosen to compare an even allocation to one based on estimated demand (using estimated rates) with a fixed fleet size of ??. To compare the two different placement types I will be comparing the mean number of requests that are not served each day.
 
-![](images/clipboard-4148693652.png)
+You may assume that a bike arrives at its destination immediately after a request is served, so you do not need to model travel time.
 
 ## Implement
 

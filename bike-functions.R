@@ -1,16 +1,103 @@
 # This R Script contains the functions for estimating arrival rates and 
 # simulating arrivals.
 
+#' CLEAN DATA
+#' 
+#' @description Cleans our the raw bike data to be used for our analysis.
+#' - converts start_station and end_station to characters
+#' - converts start_time and end_time to be UTC time stamps
+#' - stops if any of the values are NA, if a trip ends early and if 
+#' there is a station with R as the start and end station
+#' 
+#' @param bikes_raw (df) The raw bikes df
+clean_data <- function(bike_raw) {
+  bike <- bike_raw |>
+    mutate(start_station = as.character(start_station),
+           end_station = as.character(end_station),
+           start_time = ymd_hms(start_time, tz = "UTC"),
+           end_time = ymd_hms(end_time, tz = "UTC"))
+  
+  if (anyNA(bike)){
+    stop("NA values in data")
+  }
+  if (!all(bike$end_time >= bike$start_time)){
+    stop("Invalid start and end times")
+  }
+  if (any(bike$start_station == "R" & bike$end_station == "R")){
+    stop("Invalid start and end times")
+  }
+  
+  return(bike)
+}
+
+
+#' CREATE PLACEMENTS
+#' 
+#' @description
+#' A short description...
+#' @param name description
+#' 
+create_placements <- function(stations, rates, num_bikes) {
+  
+  # Initializing variables
+  num_stations <- length(stations)
+  
+  # 1. Even allocation
+  base <- num_bikes %/% num_stations
+  rem <- num_bikes %% num_stations
+  
+  even_bikes <- rep(base, num_stations)
+  
+  if (rem > 0) {
+    even_bikes[1:rem] <- even_bikes[1:rem] + 1
+  }
+  
+  # 2. Demand-based estimation
+  station_demand <- rates %>%
+    group_by(origin) %>%
+    summarise(total_rate = sum(rate, na.rm = TRUE), .groups = "drop") %>%
+    right_join(data.frame(station = stations), by = c("origin" = "station")) %>%
+    mutate(total_rate = replace_na(total_rate, 0))
+  
+  # Calculate demand-based allocation
+  exact_bikes <- if (sum(station_demand$total_rate) == 0) {
+    even_bikes
+  } else {
+    num_bikes * station_demand$total_rate / sum(station_demand$total_rate)
+  }
+  
+  demand_bikes <- floor(exact_bikes)
+  
+  # Distribute remaining bikes to stations with largest fractional remainders
+  remaining <- num_bikes - sum(demand_bikes)
+  
+  if (remaining > 0) {
+    order_remainders <- order(exact_bikes - demand_bikes, decreasing = TRUE)
+    demand_bikes[order_remainders[seq_len(remaining)]] <-
+      demand_bikes[order_remainders[seq_len(remaining)]] + 1
+  }
+  
+  # 3. Combine allocations
+  placements <- data.frame(
+    station = stations,
+    even = even_bikes,
+    demand_based = demand_bikes
+  )
+  
+  return(placements)
+}
+
 #' CREATE EVENT TABLE HELPER
 #' 
-#'@description This function creates a events table based off of start_station,
+#' @description This function creates a events table based off of start_station,
 #' start_time, end_station, and end_time. The change is + 1 for start stations
 #' and -1 for end stations. 
+#' 
 #' @param data bike data
+#' 
 #' @return a df with X, event_type, time, station, inventory_change, and 
 #' priority arranged based off of the priority and original row order
-create_event_table <- function(data) {
-  # enures all station labels are character types
+create_events <- function(data) {
   data$start_station <- as.character(data$start_station)
   data$end_station <- as.character(data$end_station)
   
@@ -33,8 +120,8 @@ create_event_table <- function(data) {
         TRUE ~ 3
       )
     ) %>%
-    select(X, event_type, time, station, inventory_change, priority) %>%
-    arrange(time, priority, X)
+    select(time, station, inventory_change, priority) %>%
+    arrange(time, priority)
   
   return(event_table)
 }
@@ -44,7 +131,7 @@ create_event_table <- function(data) {
 #' @description Calculates the hourly availability at each station based on
 #' the fraction of the time that there is at least one bike available 
 #' 
-#' @param events (df) event_table from the create_event_table() function
+#' @param events (df) event_table from the create_events() function
 #' @param stations (list) of the relevant stations
 #' @param window_start (POSIXct) start of time window
 #' @param window_end (POSIXct) end of time window
@@ -57,12 +144,7 @@ calculate_availability <- function(events, stations,
   # Split window into hourly intervals starting with the 
   # start_window and the next hour after that, continuing until
   # the window_end
-  boundaries <- sort(unique(c(
-    window_start,
-    seq(ceiling_date(window_start, "hour"),
-        window_end, by = "hour"),
-    window_end
-  )))
+  boundaries <- seq(window_start, window_end, by = "hour")
   
   # initialize availability df
   availability <- data.frame()
@@ -83,7 +165,7 @@ calculate_availability <- function(events, stations,
       # Inventory at beginning of interval
       # sums the changes for the times less than or equal to the start
       inventory <- sum(
-        station_events$change[station_events$time <= start]
+        station_events$inventory_change[station_events$time <= start]
       )
       
       # Events occurring during interval
@@ -92,16 +174,21 @@ calculate_availability <- function(events, stations,
         filter(time > start, time < end) %>%
         # calculate the sum change for each time
         group_by(time) %>%
-        summarise(change = sum(change), .groups = "drop")
+        summarise(inventory_change = sum(inventory_change), .groups = "drop")
       
       # Calculate time inventory is positive
       times <- c(start, hour_events$time, end)
       # 0 at the end bc endpoint is excluded
-      changes <- c(hour_events$change, 0)
+      changes <- c(hour_events$inventory_change, 0)
       
       # the number of bikes added including initial inventory excluding the 
       # end point
       inventory_levels <- inventory + cumsum(c(0, head(changes, -1)))
+      
+      if (any(inventory_levels < 0)) {
+        warning("Some station counts are negative (a bike left an empty ",
+                "station); those periods count as unavailable.")
+      }
       
       # difference between 2nd and 1st, 3rd and 2nd etc
       # times[-length(times)] removes the element at the index length(times)
@@ -109,7 +196,7 @@ calculate_availability <- function(events, stations,
         difftime(times[-1], times[-length(times)], units = "secs")
       )
       
-      # sum of the durations where the bike inventory at the station is
+      # sum of the duration where the bike inventory at the station is
       # greater than 0
       available_seconds <- sum(
         durations[inventory_levels > 0]
@@ -132,7 +219,7 @@ calculate_availability <- function(events, stations,
   }
   
   # for each unique station and hour calculate availability 
-  availability %>%
+  availability <- availability %>%
     group_by(station, hour) %>%
     summarise(
       availability = sum(available_seconds) / sum(total_seconds),
@@ -143,7 +230,7 @@ calculate_availability <- function(events, stations,
 
 #' ESTIMATING ARRIVAL RATES
 #' 
-#' @description Uses a bikeshare dataframe that has the columns 
+#' @description Uses a bikeshare data frame that has the columns 
 #' "start_station", "end_station", "start_time", "end_time" and one
 #' row per observation to calculate the per hour observed arrival rate,
 #' the availability of bikes at each station, and the expected arrival
@@ -169,39 +256,47 @@ calculate_availability <- function(events, stations,
 #' If "data" has observations after "window_end," it will not
 #' count these for inventory or arrival rate.
 #' 
-#' @return Returns a dataframe that contains 1 row for each 
-#' unique orgin and destination combination at hours 0-23 and 
+#' @return Returns a data frame that contains 1 row for each 
+#' unique origin and destination combination at hours 0-23 and 
 #' the columns containing "observed_rate", "availability", and 
 #' "rate". 
 estimate_arrival_rates <- function(data, window_start, window_end) {
-  
   # CHECK INPUTS
-  if (!is.data.frame(data)) {
-    stop("data must be a dataframe")
+  needed <- c("start_station", "end_station","start_time","end_time")
+  
+  if (!all(needed %in% names(data))) {
+    print("Missing required columns")
   }
   
-  if (!all(c("start_station", "end_station",
-             "start_time", "end_time") %in% names(data))) {
-    stop("data must contain start_station, end_station, start_time, end_time")
+  if (!is.character(data$start_station) || !is.character(data$end_station) ||
+      !inherits(data$start_time, "POSIXct") ||
+      !inherits(data$end_time, "POSIXct")) {
+    stop("Stations must be character and times POSIXct; ",
+         "clean the data first.")
   }
-  
-  if (!is.POSIXct(data$start_time) ||
-      !is.POSIXct(data$end_time)) {
-    stop("start_time and end_time must be POSIXct objects")
+  bike <- data |> mutate(row = row_number()) # keep original row order
+  if (anyNA(bike[needed])) {
+    stop("Stations and times must not be missing.")
+  }
+  if (any(bike$end_time < bike$start_time)) {
+    stop("Every end_time must be at or after its start_time.")
   }
   
   # CONVERT WINDOWS
   window_start <- as.POSIXct(window_start,
-                             format = "%Y-%m-%d %H:%M:%S",
-                             tz = attr(data$start_time, "tzone"))
+                             tz = "UTC")
   
   window_end <- as.POSIXct(window_end,
-                           format = "%Y-%m-%d %H:%M:%S",
-                           tz = attr(data$start_time, "tzone"))
+                           tz = "UTC")
   
-  if (is.na(window_start) || is.na(window_end) ||
-      window_start >= window_end) {
-    stop("Invalid observation window")
+  num_days <- as.numeric(
+    difftime(window_end, window_start, units = "days")
+  )
+  
+  if (is.na(num_days) || num_days < 1 || num_days != round(num_days) ||
+      format(window_start, "%M:%S") != "00:00") {
+    stop("The window must start on the hour and cover a whole number ",
+         "of days.")
   }
   
   # CREATE EVENTS AND STATION LIST
@@ -211,21 +306,21 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
   stations <- unique(c(bike$start_station, bike$end_station))
   
   # CALCULATE OBSERVED ARRIVAL RATES (x)
-  num_days <- as.numeric(
-    difftime(window_end, window_start, units = "days")
-  )
   
-  rate_tab <- bike %>%
-    filter(start_time >= window_start,
-           start_time < window_end) %>%
+  obs_rates <- bike %>%
+    filter(
+      start_station != "R",
+      end_station != "R",
+      start_time >= window_start,
+      start_time < window_end
+      )  %>%
     mutate(hour = hour(start_time)) %>%
     count(origin = start_station,
           destination = end_station,
           hour,
           name = "departures") %>%
     complete(
-      origin,
-      destination,
+      nesting(origin, destination),
       hour = 0:23,
       fill = list(departures = 0)
     ) %>%
@@ -237,22 +332,30 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
   )
   
   # COMBINE AND ADJUST RATES
-  rate_tab <- rate_tab %>%
+  # NA RATES
+  # NA means the origin never had a bike in that hour (availability 0), so 
+  # demand could not be observed; it does NOT mean zero demand. Each NA
+  # gets the mean of that pair's adjusted hourly
+  # rates (0 if the pair has no observed hour at all).
+
+  adj_rates <- obs_rates %>%
     left_join(
       availability,
       by = c("origin" = "station", "hour")
     ) %>%
-    mutate(
-      rate = ifelse(
-        availability == 0,
-        NA,
-        observed_rate / availability
-      )
-    )
+    mutate(rate = if_else(!is.na(availability) & availability > 0,
+                          observed_rate / availability,
+                          NA)) %>% 
+    group_by(origin, destination) %>%
+    mutate(pair_avg = if (all(is.na(rate))) 0 else mean(rate, na.rm = TRUE),
+           rate = ifelse(is.na(rate), pair_avg, rate)) %>% 
+    ungroup() %>%
+    select(-pair_avg) 
   
-  return(as.data.frame(rate_tab))
+  stopifnot(!anyNA(adj_rates$rate_filled))
+  
+  return(as.data.frame(adj_rates))
 }
-
 
 #' SIMULATING ARRIVAL RATES FOR ORIGIN-DESTINATION
 #' 
@@ -260,7 +363,7 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
 #' to simulate arrival times within a designated "start_time" and 
 #' "end_time." 
 #' 
-#' @param rates Dataframe of observed rates, availability, and 
+#' @param rates Data frame of observed rates, availability, and 
 #' calculated expected rates for each unique origin-destination
 #' pair at hours 0-23. Ideally, this is direct output from the
 #' estimate_arrival_rates function. 
@@ -275,155 +378,118 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
 #' This must be formatted in a way that would allow it to be 
 #' converted to a POSIXct object with structure "%H:%M:%S".
 #' 
-#' @return A dataframe containing arrival times, sorted 
+#' @return A data frame containing arrival times, sorted 
 #' closest to furthest from designated start time. It will
 #' also contain the origin and destination of each arrival time.
-
 simulate_arrivals <- function(rates, start_time, end_time) {
   
-  # Initialize empty output
-  arrival_tab <- data.frame(
-    origin = rates$origin[FALSE],
-    destination = rates$destination[FALSE],
-    arrival_time = as.POSIXct(character(), tz = "")
-  )
-  
-  if (end_time <= start_time) {
-    return(arrival_tab)
+  # CHECK THE INPUT
+  needed <- c("origin", "destination", "hour", "rate")
+  if (!all(needed %in% names(rates))) {
+    stop("`rates` must have columns: ", paste(needed, collapse = ", "))
+  }
+  if (any(rates$rate < 0, na.rm = TRUE)) stop("Rates cannot be negative.")
+  if (!all(rates$hour %in% 0:23)) stop("`hour` must be between 0 and 23.")
+  start_time <- as.POSIXct(start_time, tz = "UTC")
+  end_time <- as.POSIXct(end_time, tz = "UTC")
+  total_hours <- as.numeric(difftime(end_time, start_time, units = "hours"))
+  if (is.na(total_hours) || total_hours < 0) {
+    stop("end_time must be at or after start_time.")
   }
   
-  # STEP 1: Impute missing rates
-  sim_rates <- rates
-  imputation_log <- list()
-  
-  for (i in seq_len(nrow(sim_rates))) {
-    
-    if (is.finite(sim_rates$rate[i])) next
-    
-    # Same OD pair, other hours
-    other_rates <- rates$rate[
-      rates$origin == rates$origin[i] &
-        rates$destination == rates$destination[i] &
-        is.finite(rates$rate)
-    ]
-    
-    if (length(other_rates) > 0) {
-      
-      replacement <- mean(other_rates)
-      
-    } else {
-      
-      # Same origin and hour, other destinations
-      other_rates <- rates$rate[
-        rates$origin == rates$origin[i] &
-          rates$hour == rates$hour[i] &
-          is.finite(rates$rate)
-      ]
-      
-      if (length(other_rates) > 0) {
-        replacement <- mean(other_rates)
-      } else {
-        
-        # Overall average for the same hour
-        other_rates <- rates$rate[
-          rates$hour == rates$hour[i] &
-            is.finite(rates$rate)
-        ]
-        
-        replacement <- if (length(other_rates) > 0) {
-          mean(other_rates)
-        } else {
-          0
-        }
-      }
-    }
-    
-    sim_rates$rate[i] <- replacement
-    
-    imputation_log[[length(imputation_log) + 1]] <-
-      data.frame(
-        origin = rates$origin[i],
-        destination = rates$destination[i],
-        hour = rates$hour[i],
-        imputed_rate = replacement
-      )
-  }
-  
-  # STEP 2: Simulate arrivals for each OD pair
-  arrival_list <- list()
-  
-  pairs <- unique(sim_rates[c("origin", "destination")])
-  
-  for (i in seq_len(nrow(pairs))) {
-    
-    pair_rates <- sim_rates[
-      sim_rates$origin == pairs$origin[i] &
-        sim_rates$destination == pairs$destination[i],
-    ]
-    
-    max_rate <- max(pair_rates$rate)
-    
-    if (max_rate <= 0) next
-    
-    candidate_time <- start_time
-    accepted_times <- as.POSIXct(character(), tz = "")
-    
-    # Generate candidate arrivals using exponential waiting times
+  # PREPARE EMPTY TABLE WITH THE RIGHT STRUCTURE
+  arrivals <- tibble(origin = character(), destination = character(),
+                     arrival_time = as.POSIXct(character(), tz = "UTC"))
+  pairs <- distinct(rates, origin, destination)
+  for (k in seq_len(nrow(pairs))) {
+    pair <- rates |>
+      filter(origin == pairs$origin[k], destination == pairs$destination[k])
+    # the pair's 24 hourly rates (position 1 = hour 0, ..., 24 = hour 23)
+    hourly <- rep(0, 24)
+    hourly[pair$hour + 1] <- pair$rate
+    hourly[is.na(hourly)] <- 0
+    M <- max(hourly)
+    if (M == 0) next # means there were no arrivals for this pair
+    # candidates from a constant-rate process with rate M: add exponential
+    # waiting times (in hours) until we pass the end of the window
+    candidates <- c()
+    t <- 0
     repeat {
-      
-      candidate_time <- candidate_time +
-        rexp(1, rate = max_rate) * 3600
-      
-      if (candidate_time >= end_time) break
-      
-      # Determine the candidate's hour
-      candidate_hour <- as.integer(
-        format(candidate_time, "%H", tz = "")
-      )
-      
-      actual_rate <- pair_rates$rate[
-        pair_rates$hour == candidate_hour
-      ]
-      
-      if (length(actual_rate) == 0) next
-      
-      # Accept or reject candidate using thinning
-      if (runif(1) < actual_rate[1] / max_rate) {
-        accepted_times <- c(accepted_times, candidate_time)
-      }
+      t <- t + rexp(1, rate = M)
+      if (t >= total_hours) break
+      candidates <- c(candidates, t)
     }
-    
-    # Save accepted arrivals
-    if (length(accepted_times) > 0) {
-      
-      arrival_list[[length(arrival_list) + 1]] <-
-        data.frame(
-          origin = rep(pairs$origin[i], length(accepted_times)),
-          destination = rep(pairs$destination[i], length(accepted_times)),
-          arrival_time = accepted_times
-        )
-    }
+    if (length(candidates) == 0) next
+    times <- start_time + candidates * 3600 # hours -> seconds
+    # thinning: keep a candidate in hour h with probability hourly[h] / M
+    accept_prob <- hourly[hour(times) + 1] / M
+    keep <- runif(length(times)) < accept_prob
+    new_arrivals <- tibble(origin = as.character(pairs$origin[k]),
+                           destination = as.character(pairs$destination[k]),
+                           arrival_time = times[keep])
+    arrivals <- bind_rows(arrivals, new_arrivals)
   }
-  
-  # STEP 3: Combine arrivals
-  if (length(arrival_list) > 0) {
-    
-    arrival_tab <- do.call(rbind, arrival_list)
-    
-    arrival_tab <- arrival_tab[
-      order(arrival_tab$arrival_time),
-    ]
-    
-    rownames(arrival_tab) <- NULL
-  }
-  
-  attr(arrival_tab, "imputed_rates") <-
-    if (length(imputation_log) > 0) {
-      do.call(rbind, imputation_log)
-    } else {
-      data.frame()
-    }
-  
-  return(arrival_tab)
+
+    arrivals <- arrange(arrivals, arrival_time)
+  return(arrivals)
 }
+
+#' EVALUATE PLACEMENTS
+#' 
+#' @description Based off of simulated requests and two types of 
+#' inital placements. This function compares the number of mean unserved 
+#' requests per day. 
+#' 
+#' @return The number of requests not served for a even allocation and a
+#' demand based allocation. 
+evaluate_placements <- function(arrivals, placements) {
+  
+  # Initialize inventories
+  even_inventory <- placements$even
+  demand_inventory <- placements$demand_based
+  num_days = as.numeric(difftime(arrivals$arrival_date[1], 
+                                 arrivals$arrival_date[length[arrivals]], 
+                                 units = "days"))
+  
+  # Initialize not served request counters
+  even_unserved <- 0
+  demand_unserved <- 0
+  
+  for (i in seq_len(nrow(arrivals))) {
+    
+    origin <- arrivals$origin[i]
+    destination <- arrivals$destination[i]
+    
+    # Find station indices
+    o <- match(origin, placements$station)
+    d <- match(destination, placements$station)
+    
+    # EVEN PLACEMENT
+    if (even_inventory[o] > 0) {
+      even_inventory[o] <- even_inventory[o] - 1
+      even_inventory[d] <- even_inventory[d] + 1
+    } else {
+      even_unserved <- even_unserved + 1
+    }
+    
+    # DEMAND-BASED PLACEMENT
+    if (demand_inventory[o] > 0) {
+      demand_inventory[o] <- demand_inventory[o] - 1
+      demand_inventory[d] <- demand_inventory[d] + 1
+    } else {
+      demand_unserved <- demand_unserved + 1
+    }
+  }
+  
+  # Return results
+  evaluation <- data.frame(
+    placement = c("even", "demand_based"),
+    unserved_r_per_d = c(even_unserved/num_days, demand_unserved/num_days),
+    se = 
+  )
+  print(evaluation)
+}
+  
+  # TODO: add standard error, which station there was the most un served bikes, 
+  # make it so that you can save a file with the results locally
 
