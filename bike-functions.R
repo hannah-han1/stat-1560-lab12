@@ -24,7 +24,7 @@ clean_data <- function(bike_raw) {
     stop("Invalid start and end times")
   }
   if (any(bike$start_station == "R" & bike$end_station == "R")){
-    stop("Invalid start and end times")
+    stop("Invalid R to R trip")
   }
   
   return(bike)
@@ -265,7 +265,7 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
   needed <- c("start_station", "end_station","start_time","end_time")
   
   if (!all(needed %in% names(data))) {
-    print("Missing required columns")
+    stop("Missing required columns")
   }
   
   if (!is.character(data$start_station) || !is.character(data$end_station) ||
@@ -303,7 +303,7 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
   bike <- data %>% arrange(start_time)
   events <- create_events(bike)
   
-  stations <- unique(c(bike$start_station, bike$end_station))
+  stations <- setdiff(unique(c(bike$start_station, bike$end_station)), "R")
   
   # CALCULATE OBSERVED ARRIVAL RATES (x)
   
@@ -352,7 +352,7 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
     ungroup() %>%
     select(-pair_avg) 
   
-  stopifnot(!anyNA(adj_rates$rate_filled))
+  stopifnot(!anyNA(adj_rates$rate))
   
   return(as.data.frame(adj_rates))
 }
@@ -370,13 +370,13 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
 #' @param start_time Character string denoting the beginning of
 #' the period over which we would like to simulate arrival times.
 #' This must be formatted in a way that would allow it to be 
-#' converted to a POSIXct object with structure "%H:%M:%S".
+#' converted to a POSIXct object with structure ""2026-01-01 00:00:00"".
 #' @param end_time Character string denoting the end of
 #' the period over which we would like to simulate arrival times.
 #' Arrivals will be generated up to this threshold, but not 
 #' inclusive of it.
 #' This must be formatted in a way that would allow it to be 
-#' converted to a POSIXct object with structure "%H:%M:%S".
+#' converted to a POSIXct object with structure ""2026-01-01 00:00:00"".
 #' 
 #' @return A data frame containing arrival times, sorted 
 #' closest to furthest from designated start time. It will
@@ -392,6 +392,7 @@ simulate_arrivals <- function(rates, start_time, end_time) {
   if (!all(rates$hour %in% 0:23)) stop("`hour` must be between 0 and 23.")
   start_time <- as.POSIXct(start_time, tz = "UTC")
   end_time <- as.POSIXct(end_time, tz = "UTC")
+  
   total_hours <- as.numeric(difftime(end_time, start_time, units = "hours"))
   if (is.na(total_hours) || total_hours < 0) {
     stop("end_time must be at or after start_time.")
@@ -442,54 +443,103 @@ simulate_arrivals <- function(rates, start_time, end_time) {
 #' 
 #' @return The number of requests not served for a even allocation and a
 #' demand based allocation. 
-evaluate_placements <- function(arrivals, placements) {
+evaluate_placements <- function(arrivals, placements, num_days = 1) {
   
-  # Initialize inventories
-  even_inventory <- placements$even
-  demand_inventory <- placements$demand_based
-  num_days = as.numeric(difftime(arrivals$arrival_date[1], 
-                                 arrivals$arrival_date[length[arrivals]], 
-                                 units = "days"))
-  
-  # Initialize not served request counters
-  even_unserved <- 0
-  demand_unserved <- 0
-  
-  for (i in seq_len(nrow(arrivals))) {
-    
-    origin <- arrivals$origin[i]
-    destination <- arrivals$destination[i]
-    
-    # Find station indices
-    o <- match(origin, placements$station)
-    d <- match(destination, placements$station)
-    
-    # EVEN PLACEMENT
-    if (even_inventory[o] > 0) {
-      even_inventory[o] <- even_inventory[o] - 1
-      even_inventory[d] <- even_inventory[d] + 1
-    } else {
-      even_unserved <- even_unserved + 1
-    }
-    
-    # DEMAND-BASED PLACEMENT
-    if (demand_inventory[o] > 0) {
-      demand_inventory[o] <- demand_inventory[o] - 1
-      demand_inventory[d] <- demand_inventory[d] + 1
-    } else {
-      demand_unserved <- demand_unserved + 1
-    }
+  o <- match(arrivals$origin, placements$station)
+  d <- match(arrivals$destination, placements$station)
+  if (anyNA(c(o, d))) {
+    stop("Arrivals contain stations that are not in `placements`.")
   }
   
+  # Number of unserved requests when starting from `inventory`
+  count_unserved <- function(inventory) {
+    unserved <- 0
+    for (i in seq_along(o)) {
+      if (inventory[o[i]] > 0) {
+        inventory[o[i]] <- inventory[o[i]] - 1
+        inventory[d[i]] <- inventory[d[i]] + 1
+      } else {
+        unserved <- unserved + 1
+      }
+    }
+    unserved
+  }
+  
+  total <- nrow(arrivals)
+  unserved <- c(count_unserved(placements$even),
+                count_unserved(placements$demand_based))
+
   # Return results
   evaluation <- data.frame(
     placement = c("even", "demand_based"),
-    unserved_r_per_d = c(even_unserved/num_days, demand_unserved/num_days),
-    se = 
+    unserved_requests = unserved,
+    served = total - unserved,
+    total_requests = total,
+    unserved_per_day = unserved / num_days
   )
-  print(evaluation)
+}
+
+#' RUN SIMULATIONS
+#'
+#' @description Simulates `n_sims` sets of requests and evaluates both
+#' placements on each one, so both see identical requests.
+#'
+#' @param rates output of estimate_arrival_rates() (needs a `rate` column)
+#' @param placements output of create_placements()
+#' @param start_time,end_time simulation window, as in simulate_arrivals()
+#' @param n_sims number of replications
+#' @param seed optional seed
+#'
+#' @return (df) evaluate_placements() output for each replication, plus `sim`.
+run_simulations <- function(rates, placements, start_time, end_time,
+                            n_sims = 500, seed = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+  num_days <- as.numeric(difftime(as.POSIXct(end_time, tz = "UTC"),
+                                  as.POSIXct(start_time, tz = "UTC"),
+                                  units = "days"))
+  bind_rows(lapply(seq_len(n_sims), function(i) {
+    arrivals <- simulate_arrivals(rates, start_time, end_time)
+    mutate(evaluate_placements(arrivals, placements, num_days), sim = i)
+  }))
 }
   
-  # TODO: add standard error, which station there was the most un served bikes, 
-  # make it so that you can save a file with the results locally
 
+#' SUMMARIZE PLACEMENTS
+#'
+#' @description Summary table and paired test of the two placements across
+#' replications. The confidence intervals describe simulation uncertainty in
+#' the model's mean unserved requests per day; they shrink as `n_sims` grows.
+#'
+#' @param sims (df) output of run_simulations()
+#' @param conf_level confidence level for the intervals and the test
+#'
+#' @return list with
+#'   `table` per placement: mean served and unserved requests per replication,
+#'           % unserved, and mean unserved per day with its t-based CI
+#'   `test`  paired t-test of unserved per day (even vs demand_based); a
+#'           positive mean difference means demand_based leaves fewer unserved
+summarize_placements <- function(sims, conf_level = 0.95) {
+  
+  table <- sims %>%
+    group_by(placement) %>%
+    summarise(
+      n_sims = n(),
+      mean_unserved = mean(unserved_requests),
+      mean_unserved_per_day = mean(unserved_per_day),
+      margin = qt(1 - (1 - conf_level) / 2, n_sims - 1) *
+        sd(unserved_per_day) / sqrt(n_sims),
+      ci_low = mean_unserved_per_day - margin,
+      ci_high = mean_unserved_per_day + margin,
+      .groups = "drop"
+    ) %>%
+    select(-margin)
+  
+  # Both placements see the same requests, so compare them as pairs
+  wide <- sims %>%
+    select(sim, placement, unserved_per_day) %>%
+    pivot_wider(names_from = placement, values_from = unserved_per_day)
+  
+  list(table = table,
+       test = t.test(wide$even, wide$demand_based, paired = TRUE,
+                     conf.level = conf_level))
+}

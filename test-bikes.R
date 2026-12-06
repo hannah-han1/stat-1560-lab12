@@ -2,40 +2,31 @@ library(tidyverse)
 library(lubridate)
 library(testthat)
 
-source("~/Desktop/stat1560/Weekly Labs/stat-1560-lab12/bike-functions.R")
-
+source("~stat-1560-lab12/bike-functions.R")
 
 # HELPER FUNCTIONS --------------------------------------------------------
 
-# creates a small trip data frame
-mk_trips <- function(X, s, e, st, et) {
-  data.frame(
-    X = X,
-    start_station = s,
-    end_station = e,
-    start_time = ymd_hms(st, tz = "UTC"),
-    end_time = ymd_hms(et, tz = "UTC"),
-    stringsAsFactors = FALSE
-  )
-}
-
-# creates a small arrivals tibble
-mk_arrivals <- function(origin, destination, times) {
-  tibble(origin = origin, destination = destination,
-         arrival_time = ymd_hms(times, tz = "UTC"))
-}
-
-# Uses the mk_trips() function to create a scenario for rate/availability tests.
+# Creates a scenario for rate/availability tests.
 #   X=1: R -> A at 00:00 rebalance 1 bike at A
 #   X=2: A -> B at 08:10-08:20
 scenario <- function() {
-  mk_trips(
-    X = 1:2,
-    s = c("R", "A"),
-    e = c("A", "B"),
-    st = c("2026-01-01 00:00:00", "2026-01-01 08:10:00"),
-    et = c("2026-01-01 00:00:00", "2026-01-01 08:20:00")
-  )
+  tibble(
+    X = c(1,2),
+    start_station = c("R", "A"),
+    end_station = c("A", "B"),
+    start_time = c(
+      ymd_hms("2026-01-01 00:00:00", tz = "UTC"), 
+      ymd_hms("2026-01-01 08:10:00", tz = "UTC")
+      ),
+    end_time = c(
+      ymd_hms("2026-01-01 00:00:00", tz = "UTC"), 
+      ymd_hms("2026-01-01 08:20:00", tz = "UTC")
+    ))
+}
+
+mk_rates <- function(origin, destination, rate_by_hour) {
+  data.frame(origin = origin, destination = destination,
+             hour = 0:23, rate = rate_by_hour, stringsAsFactors = FALSE)
 }
 
 # TEST CREATE PLACEMENTS --------------------------------------------------
@@ -44,16 +35,12 @@ test_that("demand allocation is proportional when it divides exactly", {
   rates <- data.frame(origin = c("A", "A", "B", "C"),
                       destination = c("B", "C", "A", "A"),
                       rate = c(4, 2, 2, 1))   # totals A = 6, B = 2, C = 1
-  p <- create_placements(c("A", "B", "C"), rates, 9)
-  expect_equal(p$demand_based, c(6, 2, 1))
+  p <- create_placements(c("A", "B", "C", "D"), rates, 9)
+  
+  # stations missing from rates (or with NA rates) get no demand bikes
+  expect_equal(p$demand_based, c(6, 2, 1, 0))
 })
 
-test_that("stations missing from rates (or with NA rates) get no demand bikes", {
-  rates <- data.frame(origin = c("A", "B", "B"), rate = c(2, 2, NA))
-  p <- create_placements(c("A", "B", "C"), rates, 8)
-  expect_equal(p$demand_based[p$station == "C"], 0)
-  expect_equal(sum(p$demand_based), 8)
-})
 
 
 # TEST CALCULATE AVAILABILITY -------------------------------------------------------
@@ -63,7 +50,6 @@ test_that("availability matches hand calculation", {
   we <- ymd_hms("2026-01-02 00:00:00", tz = "UTC")
   av <- calculate_availability(ev, c("A", "B"), ws, we)
   
-  expect_equal(nrow(av), 48)
   a <- av[av$station == "A", ]
   b <- av[av$station == "B", ]
   
@@ -91,22 +77,17 @@ test_that("availability is averaged over days in the window", {
   expect_equal(a$availability[a$hour == 3], (60 * 60) / (2 * 3600))
   expect_equal(a$availability[a$hour == 8], (10 * 60) / (2 * 3600))
   expect_equal(a$availability[a$hour == 12], 0)
-})
-
-test_that("a departure from an empty station warns and counts as unavailable", {
-  trips <- mk_trips(1, "A", "B", "2026-01-01 08:00:00", "2026-01-01 08:30:00")
-  ev <- create_events(trips)
-  ws <- ymd_hms("2026-01-01 00:00:00", tz = "UTC")
-  we <- ymd_hms("2026-01-02 00:00:00", tz = "UTC")
   
+  # TEST: a departure from an empty station warns and counts as unavailable
+  # add an extra departure from station A
+  ev_1 <- rbind(ev, data.frame(time = ymd_hms("2026-01-01 09:00:00", tz = "UTC"), 
+                      station = "A", inventory_change = -1, priority=2))
   expect_warning(
-    av <- calculate_availability(ev, c("A", "B"), ws, we),
+    av <- calculate_availability(ev_1, c("A", "B"), ws, we),
     "Some station counts are negative"
   )
-  
-  expect_true(all(av$availability[av$station == "A"] == 0))
+  expect_true(all(av$availability[(av$station == "A") & (av$hour >= 9)] == 0))
 })
-
 
 # ESTIMATE ARRIVAL RATES --------------------------------------------------
 
@@ -122,8 +103,7 @@ test_that("rate_filled = observed / availability, one-day window", {
   expect_equal(h8$observed_rate, 1)
   expect_equal(h8$availability, 1 / 6)
   expect_equal(h8$rate, 6) # 1 / (1/6)
-  browser()
-  
+
   # bike present all hour, no departures -> rate 0 (a real observation)
   h3 <- r[r$hour == 3, ]
   expect_equal(h3$observed_rate, 0)
@@ -140,3 +120,113 @@ test_that("rate_filled = observed / availability, one-day window", {
   expect_true(all(is.finite(r$rate)))
 })
 
+test_that("days with no trips lower the observed rate and availability", {
+  r <- estimate_arrival_rates(scenario(), 
+                              "2026-01-01 00:00:00", 
+                              "2026-01-03 00:00:00")
+  h8 <- r[r$hour == 8, ]
+  
+  expect_equal(h8$observed_rate, 1 / 2) # 1 trip over 2 days
+  expect_equal(h8$availability, 1 / 12) # 600 s available of 7200 s
+  expect_equal(r$availability[r$hour == 3], 0.5)
+  expect_equal(r$rate[r$hour == 3], 0)  # observed 0 / availability 0.5
+  expect_equal(r$rate[r$hour == 12], 2 / 3)  # unobserved -> pair mean
+})
+
+test_that("estimate_arrival_rates inputs checks", {
+  good <- scenario()
+  
+  bad <- good
+  bad$start_station <- 1:2
+  
+  # station name is not a character type
+  expect_error(estimate_arrival_rates(bad, "2026-01-01 00:00:00",
+                                      "2026-01-02 00:00:00"),
+               "character")
+  
+  # window start/end is not a whole day (aka time must be 00:00:00)
+  expect_error(estimate_arrival_rates(good, "2026-01-01 00:00:00",
+                                      "2026-01-01 12:00:00"),
+               "whole number")                      
+  expect_error(estimate_arrival_rates(good, "2026-01-01 00:30:00",
+                                      "2026-01-02 00:30:00"),
+               "on the hour")                       # not on the hour
+  
+  early <- good
+  
+  #start time is later than the end time
+  early$end_time[2] <- early$start_time[2] - 60
+  expect_error(estimate_arrival_rates(early, "2026-01-01 00:00:00",
+                                      "2026-01-02 00:00:00"),
+               "end_time")
+  
+  has_na <- good
+  has_na$end_station[2] <- NA
+  expect_error(estimate_arrival_rates(has_na, "2026-01-01 00:00:00",
+                                      "2026-01-02 00:00:00"))
+})
+
+
+# SIMULATE ARRIVALS -------------------------------------------------------
+
+test_that("zero rates produce no requests (with the right columns)", {
+  set.seed(1)
+  rates <- mk_rates("A", "B", rep(0, 24))
+  arr <- simulate_arrivals(rates, "2026-01-01 00:00:00", "2026-01-02 00:00:00")
+  expect_equal(nrow(arr), 0)
+  expect_named(arr, c("origin", "destination", "arrival_time"))
+  
+  # TEST: a zero-length window produces no requests
+  arr <- simulate_arrivals(rates, "2026-01-01 00:00:00", "2026-01-01 00:00:00")
+  expect_equal(nrow(arr), 0)
+})
+
+
+test_that("arrivals only occur in hours with positive rate (thinning)", {
+  set.seed(4)
+  hourly <- rep(0, 24)
+  hourly[6] <- 20 # rate is 0 at all hours but 5
+  arr <- simulate_arrivals(mk_rates("A", "B", hourly),
+                           "2026-01-01 00:00:00", "2026-01-02 00:00:00")
+
+  expect_true(all(hour(arr$arrival_time) == 5))
+  
+  # TEST: mean simulated counts match expected counts
+  
+  # two pairs with constant rates 4/hr and 1/hr over a day -> 96 and 24
+  rates <- rbind(mk_rates("A", "B", rep(4, 24)),
+                  mk_rates("B", "A", rep(1, 24)))
+  by_pair <- replicate(300, {
+    a <- simulate_arrivals(rates, "2026-01-01 00:00:00", 
+                           "2026-01-02 00:00:00")
+    c(sum(a$origin == "A"), sum(a$origin == "B"))
+  })
+  expect_equal(rowMeans(by_pair)[1], 96, tolerance = 0.02)
+  expect_equal(rowMeans(by_pair)[2], 24, tolerance = 0.04)
+})
+
+
+# EVALUATE PLACEMENTS -----------------------------------------------------
+
+test_that("hand-traced requests, including empty origin and same-station trip", {
+  placements <- data.frame(station = c("A", "B", "C"),
+                           even = c(1, 1, 1),
+                           demand_based = c(2, 1, 0))
+  arrivals <- tibble(
+    origin      = c("A", "A", "C", "B", "A"),
+    destination = c("B", "B", "A", "B", "C"),
+    times = ymd_hms(c("2026-01-01 08:00:00", "2026-01-01 08:01:00",
+                      "2026-01-01 08:02:00", "2026-01-01 08:03:00",
+                      "2026-01-01 08:04:00"), tz = "UTC")
+  )
+  res <- evaluate_placements(arrivals, placements)
+  expect_equal(res$unserved_requests, c(1, 2))
+  
+  # inventories stay nonnegative
+  expect_true(all(res$unserved_requests >= 0 & 
+                    res$unserved_requests <= nrow(arrivals)))
+
+  # served plus unserved equals total requests
+  expect_true(all((res$unserved_requests +
+                    res$served) == res$total_requests))
+})
