@@ -1,5 +1,5 @@
-# This R Script contains the functions for estimating arrival rates and 
-# simulating arrivals.
+# This R Script contains the functions used to run an analysis on a bikes 
+# data frame.
 
 #' CLEAN DATA
 #' 
@@ -10,6 +10,8 @@
 #' there is a station with R as the start and end station
 #' 
 #' @param bikes_raw (df) The raw bikes df
+#' 
+#' @return (df) a cleaned bikes df
 clean_data <- function(bike_raw) {
   bike <- bike_raw |>
     mutate(start_station = as.character(start_station),
@@ -34,9 +36,15 @@ clean_data <- function(bike_raw) {
 #' CREATE PLACEMENTS
 #' 
 #' @description
-#' A short description...
-#' @param name description
+#' Creates two initial bike placements:one with an even number of bikes at each 
+#' station and one that has a demand-based allocation.
 #' 
+#' @param stations (list) the stations to place bikes in
+#' @param rates (df) of the number rate of requests at each station
+#' @param num_bikes (int) fleet size
+#' 
+#' @return (df) with two rows, the first one being the even allocation and the 
+#' second being the one with a demand based allocation
 create_placements <- function(stations, rates, num_bikes) {
   
   # Initializing variables
@@ -187,7 +195,7 @@ calculate_availability <- function(events, stations,
       
       if (any(inventory_levels < 0)) {
         warning("Some station counts are negative (a bike left an empty ",
-                "station); those periods count as unavailable.")
+                "station)")
       }
       
       # difference between 2nd and 1st, 3rd and 2nd etc
@@ -438,8 +446,12 @@ simulate_arrivals <- function(rates, start_time, end_time) {
 #' EVALUATE PLACEMENTS
 #' 
 #' @description Based off of simulated requests and two types of 
-#' inital placements. This function compares the number of mean unserved 
+#' initial placements. This function compares the number of mean unserved 
 #' requests per day. 
+#' 
+#' @param arrivals (df) from the simulate arrivals function
+#' @param placements (df) from the create placements function
+#' @param num_days (int) the number of days in the window of investigation
 #' 
 #' @return The number of requests not served for a even allocation and a
 #' demand based allocation. 
@@ -512,34 +524,67 @@ run_simulations <- function(rates, placements, start_time, end_time,
 #'
 #' @param sims (df) output of run_simulations()
 #' @param conf_level confidence level for the intervals and the test
-#'
+#' @param output_dir folder for summary_table.csv and unserved_by_placement.png
+#' 
 #' @return list with
 #'   `table` per placement: mean served and unserved requests per replication,
 #'           % unserved, and mean unserved per day with its t-based CI
 #'   `test`  paired t-test of unserved per day (even vs demand_based); a
 #'           positive mean difference means demand_based leaves fewer unserved
-summarize_placements <- function(sims, conf_level = 0.95) {
+summarize_placements <- function(sims, conf_level = 0.95, output_dir) {
   
   table <- sims %>%
     group_by(placement) %>%
     summarise(
-      n_sims = n(),
+      n_sims = n_distinct(sim),
       mean_unserved = mean(unserved_requests),
       mean_unserved_per_day = mean(unserved_per_day),
-      margin = qt(1 - (1 - conf_level) / 2, n_sims - 1) *
-        sd(unserved_per_day) / sqrt(n_sims),
+      margin = qt(1 - (1 - conf_level) / 2, n() - 1) *
+        sd(unserved_per_day) / sqrt(n()),
       ci_low = mean_unserved_per_day - margin,
       ci_high = mean_unserved_per_day + margin,
       .groups = "drop"
     ) %>%
     select(-margin)
+
   
   # Both placements see the same requests, so compare them as pairs
   wide <- sims %>%
     select(sim, placement, unserved_per_day) %>%
     pivot_wider(names_from = placement, values_from = unserved_per_day)
   
+  test <- t.test(wide$even, wide$demand_based, paired = TRUE,
+                 conf.level = conf_level)
+  
+  # plot
+  plot <- ggplot(table, aes(x = placement,
+                            y = mean_unserved_per_day)) +
+    geom_col(fill = "blue", color = "lightblue") +
+    geom_errorbar(
+      aes(ymin = ci_low, ymax = ci_high),
+      width = 0.2
+    ) +
+    labs(
+      x = "Initial placement",
+      y = "Mean unserved requests per day",
+      title = "Unserved requests by placement",
+      subtitle = paste0(
+        n_distinct(sims$sim),
+        " simulated replications; ",
+        conf_level * 100,
+        "% confidence intervals"
+      )
+    ) +
+    theme_minimal()
+  
+  
+  dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+  write.csv(table, file.path(output_dir, "summary_table.csv"),
+            row.names = FALSE)
+  ggsave(file.path(output_dir, "unserved_by_placement.png"), plot,
+         width = 6, height = 4, dpi = 300)
+  
   list(table = table,
-       test = t.test(wide$even, wide$demand_based, paired = TRUE,
-                     conf.level = conf_level))
+       test = test, 
+       plot = plot)
 }

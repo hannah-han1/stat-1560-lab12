@@ -6,7 +6,7 @@ source("~stat-1560-lab12/bike-functions.R")
 
 # HELPER FUNCTIONS --------------------------------------------------------
 
-# Creates a scenario for rate/availability tests.
+# Creates a scenario for tests.
 #   X=1: R -> A at 00:00 rebalance 1 bike at A
 #   X=2: A -> B at 08:10-08:20
 scenario <- function() {
@@ -24,6 +24,8 @@ scenario <- function() {
     ))
 }
 
+# Makes a df with rates for hour 0 to 23 using origin, destination,
+# and rate_by_hour as inputs 
 mk_rates <- function(origin, destination, rate_by_hour) {
   data.frame(origin = origin, destination = destination,
              hour = 0:23, rate = rate_by_hour, stringsAsFactors = FALSE)
@@ -34,33 +36,41 @@ mk_rates <- function(origin, destination, rate_by_hour) {
 test_that("demand allocation is proportional when it divides exactly", {
   rates <- data.frame(origin = c("A", "A", "B", "C"),
                       destination = c("B", "C", "A", "A"),
-                      rate = c(4, 2, 2, 1))   # totals A = 6, B = 2, C = 1
+                      rate = c(4, 2, 2, 1)) # totals A = 6, B = 2, C = 1
   p <- create_placements(c("A", "B", "C", "D"), rates, 9)
   
-  # stations missing from rates (or with NA rates) get no demand bikes
+  # allocation is proportional and stations missing from rates get 
+  # no demand-based bikes
   expect_equal(p$demand_based, c(6, 2, 1, 0))
 })
-
-
 
 # TEST CALCULATE AVAILABILITY -------------------------------------------------------
 test_that("availability matches hand calculation", {
   ev <- create_events(scenario())
   ws <- ymd_hms("2026-01-01 00:00:00", tz = "UTC")
   we <- ymd_hms("2026-01-02 00:00:00", tz = "UTC")
-  av <- calculate_availability(ev, c("A", "B"), ws, we)
+  av <- calculate_availability(events = ev, 
+                               stations = c("A", "B"), 
+                               window_start = ws, 
+                               window_end = we)
   
-  a <- av[av$station == "A", ]
-  b <- av[av$station == "B", ]
+  a <- av[av$station == "A", ] # availability of station A
+  b <- av[av$station == "B", ] # availability of station B
   
-  # A: bike present until 08:10 -> 10 of 60 minutes available in hour 8
+  # A
+  # bike present hr 1-7
   expect_equal(a$availability[a$hour %in% 0:7], rep(1, 8))
+  # bike present 10 of 60 minutes in hour 8
   expect_equal(a$availability[a$hour == 8], 10 / 60)
+  # bike present gone for the rest of the hours
   expect_equal(a$availability[a$hour %in% 9:23], rep(0, 15))
   
-  # B: bike arrives 08:20 -> 40 of 60 minutes available in hour 8
+  # B
+  # bike present hr 1-7
   expect_equal(b$availability[b$hour %in% 0:7], rep(0, 8))
+  # bike arrives 08:20 -> 40 of 60 minutes available in hour 8
   expect_equal(b$availability[b$hour == 8], 40 / 60)
+  # bike present for the rest of the hours
   expect_equal(b$availability[b$hour %in% 9:23], rep(1, 15))
 })
 
@@ -77,6 +87,8 @@ test_that("availability is averaged over days in the window", {
   expect_equal(a$availability[a$hour == 3], (60 * 60) / (2 * 3600))
   expect_equal(a$availability[a$hour == 8], (10 * 60) / (2 * 3600))
   expect_equal(a$availability[a$hour == 12], 0)
+  
+  #TODO: i left off 
   
   # TEST: a departure from an empty station warns and counts as unavailable
   # add an extra departure from station A
