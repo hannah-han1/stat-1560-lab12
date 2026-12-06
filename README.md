@@ -1,8 +1,3 @@
----
-title: "README"
-output: github_document
----
-
 # Bike-Share Placement Simulation
 
 ## Project Overview
@@ -152,10 +147,10 @@ The analysis also returns:
 
 ## Recommendations
 
-The paired t-test found a statistically significant difference in unserved 
-requests between even and demand-based placement strategies 
-(t = 3.11, p = 0.002). Even placement resulted in approximately 2.94 more 
-unserved requests per day than demand-based placement, on average for 100 
-simulations. The 95%confidence interval for the mean difference was 
-[1.08, 4.81]. Therefore, demand-based placement is recommended because it 
-significantly reduces the number of unserved requests compared to even placement.
+The paired t-test found that there is no statistically significant difference 
+in unserved requests between even and demand-based placement strategies 
+(t = 2.87, p = 0.06). The 95%confidence interval for the mean difference was 
+[-0.15, 5.89]. While demand-based placement demonstrated better average 
+performance, there is insufficient statistical evidence to conclude that 
+it consistently outperforms even placement. Given these results, I would
+recommend a demand based placement.

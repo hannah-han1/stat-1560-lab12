@@ -24,7 +24,7 @@ SIM_START <- "2026-01-01 00:00:00"
 SIM_END   <- "2026-01-02 00:00:00"
 
 NUM_BIKES <- 150      # bikes to place across the stations
-N_SIMS    <- 300     # simulated replications
+N_SIMS    <- 100     # simulated replications
 SEED      <- 1
 CONF      <- 0.95
 
@@ -56,5 +56,3 @@ sims <- run_simulations(rates, placements, SIM_START, SIM_END,
                        n_sims = N_SIMS, seed = SEED)
 
 summarize_placements(sims, conf_level = CONF, output_dir = OUTPUT_DIR)
-
-print(placements)
